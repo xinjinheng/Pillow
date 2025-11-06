@@ -85,3 +85,19 @@ class UnidentifiedImageError(OSError):
     """
 
     pass
+
+
+# New modules for advanced image processing
+__all__ = [
+    "MultiSpectral",
+    "ContentCompliance",
+    "CollaborativeEdit",
+    "PhysicalLighting",
+    "ImageRetrieval",
+]
+
+from . import MultiSpectral
+from . import ContentCompliance
+from . import CollaborativeEdit
+from . import PhysicalLighting
+from . import ImageRetrieval
