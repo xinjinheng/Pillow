@@ -885,26 +885,59 @@ class Image:
         :returns: An image access object.
         :rtype: :py:class:`.PixelAccess`
         """
-        if self._im is not None and self.palette and self.palette.dirty:
-            # realize palette
-            mode, arr = self.palette.getdata()
-            self.im.putpalette(self.palette.mode, mode, arr)
-            self.palette.dirty = 0
-            self.palette.rawmode = None
-            if "transparency" in self.info and mode in ("LA", "PA"):
-                if isinstance(self.info["transparency"], int):
-                    self.im.putpalettealpha(self.info["transparency"], 0)
+        try:
+            # 资源预校验
+            if self._im is None:
+                raise ValueError("Image not initialized")
+            
+            # 检查图像模式和尺寸的有效性
+            if not self.mode or not self.size:
+                raise ValueError("Invalid image mode or size")
+            
+            # 检查文件句柄状态（如果有）
+            if hasattr(self, "fp") and self.fp and not self.fp.closed:
+                # 尝试读取一个字节来检查文件是否仍然可读
+                try:
+                    pos = self.fp.tell()
+                    self.fp.read(1)
+                    self.fp.seek(pos)
+                except:
+                    raise IOError("File handle is not readable")
+            
+            if self._im is not None and self.palette and self.palette.dirty:
+                # realize palette
+                mode, arr = self.palette.getdata()
+                self.im.putpalette(self.palette.mode, mode, arr)
+                self.palette.dirty = 0
+                self.palette.rawmode = None
+                if "transparency" in self.info and mode in ("LA", "PA"):
+                    if isinstance(self.info["transparency"], int):
+                        self.im.putpalettealpha(self.info["transparency"], 0)
+                    else:
+                        self.im.putpalettealphas(self.info["transparency"])
+                    self.palette.mode = "RGBA"
                 else:
-                    self.im.putpalettealphas(self.info["transparency"])
-                self.palette.mode = "RGBA"
-            else:
-                self.palette.palette = self.im.getpalette(
-                    self.palette.mode, self.palette.mode
-                )
+                    self.palette.palette = self.im.getpalette(
+                        self.palette.mode, self.palette.mode
+                    )
 
-        if self._im is not None:
-            return self.im.pixel_access(self.readonly)
-        return None
+            if self._im is not None:
+                return self.im.pixel_access(self.readonly)
+            return None
+        except Exception as e:
+            # 记录异常
+            from . import robustness
+            robustness.record_exception(e, "PIL.Image", "load", sys._getframe().f_lineno)
+            
+            # 清理资源
+            try:
+                if hasattr(self, "fp") and self.fp and not self.fp.closed:
+                    self.fp.close()
+            except:
+                pass
+            
+            # 重新抛出异常
+            raise
 
     def verify(self) -> None:
         """
@@ -3440,6 +3473,8 @@ def open(
     fp: StrOrBytesPath | IO[bytes],
     mode: Literal["r"] = "r",
     formats: list[str] | tuple[str, ...] | None = None,
+    timeout: Optional[float] = None,
+    retries: int = 0,
 ) -> ImageFile.ImageFile:
     """
     Opens and identifies the given image file.
@@ -3536,10 +3571,11 @@ def open(
                 raise
         return None
 
-    im = _open_core(fp, filename, prefix, formats)
+    try:
+        im = _open_core(fp, filename, prefix, formats)
 
-    if im is None and formats is ID:
-        checked_formats = ID.copy()
+        if im is None and formats is ID:
+            checked_formats = ID.copy()
         if init():
             im = _open_core(
                 fp,
@@ -3548,12 +3584,31 @@ def open(
                 tuple(format for format in formats if format not in checked_formats),
             )
 
-    if im:
-        im._exclusive_fp = exclusive_fp
-        return im
+        if im:
+            im._exclusive_fp = exclusive_fp
+            return im
+    except Exception as e:
+        # 记录异常
+        from . import robustness
+        robustness.record_exception(e, "PIL.Image", "open", sys._getframe().f_lineno)
+        
+        # 清理资源
+        if exclusive_fp:
+            try:
+                fp.close()
+            except:
+                pass
+        
+        # 重新抛出异常
+        raise
+    finally:
+        # 后清理操作
+        if im is None and exclusive_fp:
+            try:
+                fp.close()
+            except:
+                pass
 
-    if exclusive_fp:
-        fp.close()
     for message in warning_messages:
         warnings.warn(message)
     msg = "cannot identify image file %r" % (filename if filename else fp)
