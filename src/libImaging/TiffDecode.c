@@ -23,6 +23,7 @@
 #endif
 
 #include "TiffDecode.h"
+#include "MemoryGuard.h"
 
 /* Convert C file descriptor to WinApi HFILE if LibTiff was compiled with tif_win32.c
  *
@@ -100,7 +101,7 @@ _tiffWriteProc(thandle_t hdata, tdata_t buf, tsize_t size) {
         }
         TRACE(("Reallocing in write to %d bytes\n", (int)newsize));
         /* malloc check ok, overflow checked above */
-        new_data = realloc(state->data, newsize);
+        new_data = IMAGING_REALLOC(state->data, newsize);
         if (!new_data) {
             // fail out
             return 0;
@@ -336,7 +337,7 @@ _decodeAsRGBA(Imaging im, ImagingCodecState state, TIFF *tiff) {
 
     /* realloc to fit whole strip */
     /* malloc check above */
-    new_data = realloc(state->buffer, state->bytes);
+    new_data = IMAGING_REALLOC(state->buffer, state->bytes);
     if (!new_data) {
         state->errcode = IMAGING_CODEC_MEMORY;
         goto decodergba_err;
@@ -445,7 +446,7 @@ _decodeTile(
 
     /* realloc to fit whole tile */
     /* malloc check above */
-    new_data = realloc(state->buffer, state->bytes);
+    new_data = IMAGING_REALLOC(state->buffer, state->bytes);
     if (!new_data) {
         state->errcode = IMAGING_CODEC_MEMORY;
         return -1;
@@ -551,7 +552,7 @@ _decodeStrip(
 
     /* realloc to fit whole strip */
     /* malloc check above */
-    new_data = realloc(state->buffer, state->bytes);
+    new_data = IMAGING_REALLOC(state->buffer, state->bytes);
     if (!new_data) {
         state->errcode = IMAGING_CODEC_MEMORY;
         return -1;
@@ -860,7 +861,10 @@ ImagingLibTiffEncodeInit(ImagingCodecState state, char *filename, int fp) {
         // if we need bigger.
         TRACE(("Opening a buffer for writing \n"));
         /* calloc check ok, small constant allocation */
-        clientstate->data = calloc(bufsize, 1);
+        clientstate->data = IMAGING_MALLOC(bufsize);
+        if (clientstate->data) {
+            memset(clientstate->data, 0, bufsize);
+        }
         clientstate->size = bufsize;
         clientstate->flrealloc = 1;
 
@@ -1042,7 +1046,7 @@ ImagingLibTiffEncode(Imaging im, ImagingCodecState state, UINT8 *buffer, int byt
                     TIFFCleanup(tiff);
                     clientstate->tiff = NULL;
                 } else {
-                    free(clientstate->data);
+                    IMAGING_FREE(clientstate->data);
                 }
                 return -1;
             }
@@ -1058,7 +1062,7 @@ ImagingLibTiffEncode(Imaging im, ImagingCodecState state, UINT8 *buffer, int byt
                 // likely reason is memory.
                 state->errcode = IMAGING_CODEC_MEMORY;
                 if (!clientstate->fp) {
-                    free(clientstate->data);
+                    IMAGING_FREE(clientstate->data);
                 }
                 return -1;
             }
@@ -1082,7 +1086,7 @@ ImagingLibTiffEncode(Imaging im, ImagingCodecState state, UINT8 *buffer, int byt
         if (clientstate->loc == clientstate->eof) {
             TRACE(("Hit EOF, calling an end, freeing data"));
             state->errcode = IMAGING_CODEC_END;
-            free(clientstate->data);
+            IMAGING_FREE(clientstate->data);
         }
         return read;
     }
