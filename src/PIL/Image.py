@@ -38,9 +38,12 @@ import struct
 import sys
 import tempfile
 import warnings
+import time
 from collections.abc import MutableMapping
 from enum import IntEnum
-from typing import IO, Protocol, cast
+from typing import IO, Protocol, cast, Dict, List, Any
+
+from . import robustness
 
 # VERSION was removed in Pillow 6.0.0.
 # PILLOW_VERSION was removed in Pillow 9.0.0.
@@ -3440,6 +3443,7 @@ def open(
     fp: StrOrBytesPath | IO[bytes],
     mode: Literal["r"] = "r",
     formats: list[str] | tuple[str, ...] | None = None,
+    timeout: float | None = None,
 ) -> ImageFile.ImageFile:
     """
     Opens and identifies the given image file.
@@ -3461,6 +3465,8 @@ def open(
        Pass ``None`` to try all supported formats. You can print the set of
        available formats by running ``python3 -m PIL`` or using
        the :py:func:`PIL.features.pilinfo` function.
+    :param timeout: Timeout in seconds for network operations. If None, uses
+       adaptive timeout based on recent network performance.
     :returns: An :py:class:`~PIL.Image.Image` object.
     :exception FileNotFoundError: If the file cannot be found.
     :exception PIL.UnidentifiedImageError: If the image cannot be opened and
@@ -3488,18 +3494,74 @@ def open(
 
     exclusive_fp = False
     filename: str | bytes = ""
+    is_network_path = False
+    
+    # Check if this is a network path
     if is_path(fp):
         filename = os.fspath(fp)
-        fp = builtins.open(filename, "rb")
-        exclusive_fp = True
+        if isinstance(filename, str) and (filename.startswith("http://") or filename.startswith("https://")):
+            is_network_path = True
+            # Use adaptive timeout if not specified
+            if timeout is None:
+                timeout = robustness.get_adaptive_timeout()
+            # Download network image with robustness
+            from urllib import request
+            from urllib.error import URLError, HTTPError
+            
+            start_time = time.time()
+            try:
+                with request.urlopen(filename, timeout=timeout) as response:
+                    data = response.read()
+                duration = time.time() - start_time
+                robustness.record_network_metric(True, duration, len(data))
+                fp = io.BytesIO(data)
+                exclusive_fp = True
+            except (URLError, HTTPError, TimeoutError) as e:
+                duration = time.time() - start_time
+                robustness.record_network_metric(False, duration)
+                robustness.track_exception("network_timeout", environment=f"url={filename}")
+                # Retry with exponential backoff for network errors
+                for attempt in range(2):  # 2 additional retries
+                    retry_delay = 2 ** (attempt + 1)  # 2s, 4s
+                    time.sleep(retry_delay)
+                    try:
+                        with request.urlopen(filename, timeout=timeout * (attempt + 2)) as response:
+                            data = response.read()
+                        duration = time.time() - start_time
+                        robustness.record_network_metric(True, duration, len(data))
+                        fp = io.BytesIO(data)
+                        exclusive_fp = True
+                        break
+                    except (URLError, HTTPError, TimeoutError) as e2:
+                        duration = time.time() - start_time
+                        robustness.record_network_metric(False, duration)
+                        robustness.track_exception("network_timeout", environment=f"url={filename}, attempt={attempt+1}")
+                else:
+                    # All retries failed
+                    raise
+        else:
+            # Local file
+            fp = builtins.open(filename, "rb")
+            exclusive_fp = True
     else:
         fp = cast(IO[bytes], fp)
 
     try:
         fp.seek(0)
     except (AttributeError, io.UnsupportedOperation):
-        fp = io.BytesIO(fp.read())
+        # Read all data and wrap in BytesIO
+        data = fp.read()
+        fp = io.BytesIO(data)
         exclusive_fp = True
+    
+    # Resource pre-check: verify file is not empty
+    fp.seek(0, os.SEEK_END)
+    file_size = fp.tell()
+    if file_size == 0:
+        if exclusive_fp:
+            fp.close()
+        raise ValueError("cannot open empty image file")
+    fp.seek(0)
 
     prefix = fp.read(16)
 
