@@ -16,6 +16,7 @@ Use PIL.__version__ for this Pillow version.
 from __future__ import annotations
 
 from . import _version
+from . import robustness
 
 # VERSION was removed in Pillow 6.0.0.
 # PILLOW_VERSION was removed in Pillow 9.0.0.

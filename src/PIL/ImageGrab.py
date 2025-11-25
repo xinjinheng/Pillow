@@ -22,8 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import Image
+from . import robustness
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -36,78 +38,164 @@ def grab(
     all_screens: bool = False,
     xdisplay: str | None = None,
     window: int | ImageWin.HWND | None = None,
+    retry_count: int = 2,
+    retry_delay: float = 0.5,
 ) -> Image.Image:
     im: Image.Image
     if xdisplay is None:
         if sys.platform == "darwin":
-            fh, filepath = tempfile.mkstemp(".png")
-            os.close(fh)
-            args = ["screencapture"]
-            if bbox:
-                left, top, right, bottom = bbox
-                args += ["-R", f"{left},{top},{right-left},{bottom-top}"]
-            subprocess.call(args + ["-x", filepath])
-            im = Image.open(filepath)
-            im.load()
-            os.unlink(filepath)
-            if bbox:
-                im_resized = im.resize((right - left, bottom - top))
-                im.close()
-                return im_resized
-            return im
+            for attempt in range(retry_count + 1):
+                try:
+                    fh, filepath = tempfile.mkstemp(".png")
+                    os.close(fh)
+                    args = ["screencapture"]
+                    if bbox:
+                        left, top, right, bottom = bbox
+                        args += ["-R", f"{left},{top},{right-left},{bottom-top}"]
+                    # Set timeout for subprocess
+                    result = subprocess.run(args + ["-x", filepath], timeout=10)
+                    if result.returncode != 0:
+                        raise subprocess.CalledProcessError(result.returncode, args)
+                    im = Image.open(filepath)
+                    im.load()
+                    os.unlink(filepath)
+                    if bbox:
+                        im_resized = im.resize((right - left, bottom - top))
+                        im.close()
+                        return im_resized
+                    return im
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError, IOError) as e:
+                    if attempt < retry_count:
+                        time.sleep(retry_delay * (2 ** attempt))  # Exponential backoff
+                        continue
+                    else:
+                        robustness.track_exception("grab_timeout", environment=f"platform=darwin, attempt={attempt}")
+                        raise
         elif sys.platform == "win32":
-            if window is not None:
-                all_screens = -1
-            offset, size, data = Image.core.grabscreen_win32(
-                include_layered_windows,
-                all_screens,
-                int(window) if window is not None else 0,
-            )
-            im = Image.frombytes(
-                "RGB",
-                size,
-                data,
-                # RGB, 32-bit line padding, origin lower left corner
-                "raw",
-                "BGR",
-                (size[0] * 3 + 3) & -4,
-                -1,
-            )
-            if bbox:
-                x0, y0 = offset
-                left, top, right, bottom = bbox
-                im = im.crop((left - x0, top - y0, right - x0, bottom - y0))
-            return im
+            for attempt in range(retry_count + 1):
+                try:
+                    if window is not None:
+                        all_screens = -1
+                    # Set timeout for Windows screen grab (using timeout context manager)
+                    import threading
+                    result = None
+                    error = None
+                    
+                    def grab_thread():
+                        nonlocal result, error
+                        try:
+                            result = Image.core.grabscreen_win32(
+                                include_layered_windows,
+                                all_screens,
+                                int(window) if window is not None else 0,
+                            )
+                        except Exception as e:
+                            error = e
+                    
+                    thread = threading.Thread(target=grab_thread)
+                    thread.start()
+                    thread.join(timeout=5.0)  # 5s timeout
+                    
+                    if thread.is_alive():
+                        raise TimeoutError("Windows screen grab timed out")
+                    if error:
+                        raise error
+                    if result is None:
+                        raise RuntimeError("Windows screen grab returned no result")
+                    
+                    offset, size, data = result
+                    im = Image.frombytes(
+                        "RGB",
+                        size,
+                        data,
+                        # RGB, 32-bit line padding, origin lower left corner
+                        "raw",
+                        "BGR",
+                        (size[0] * 3 + 3) & -4,
+                        -1,
+                    )
+                    if bbox:
+                        x0, y0 = offset
+                        left, top, right, bottom = bbox
+                        im = im.crop((left - x0, top - y0, right - x0, bottom - y0))
+                    return im
+                except (TimeoutError, RuntimeError, IOError) as e:
+                    if attempt < retry_count:
+                        time.sleep(retry_delay * (2 ** attempt))  # Exponential backoff
+                        continue
+                    else:
+                        robustness.track_exception("grab_timeout", environment=f"platform=win32, attempt={attempt}")
+                        raise
     # Cast to Optional[str] needed for Windows and macOS.
     display_name: str | None = xdisplay
-    try:
-        if not Image.core.HAVE_XCB:
-            msg = "Pillow was built without XCB support"
-            raise OSError(msg)
-        size, data = Image.core.grabscreen_x11(display_name)
-    except OSError:
-        if display_name is None and sys.platform not in ("darwin", "win32"):
-            if shutil.which("gnome-screenshot"):
-                args = ["gnome-screenshot", "-f"]
-            elif shutil.which("grim"):
-                args = ["grim"]
-            elif shutil.which("spectacle"):
-                args = ["spectacle", "-n", "-b", "-f", "-o"]
-            else:
-                raise
-            fh, filepath = tempfile.mkstemp(".png")
-            os.close(fh)
-            subprocess.call(args + [filepath])
-            im = Image.open(filepath)
-            im.load()
-            os.unlink(filepath)
+    for attempt in range(retry_count + 1):
+        try:
+            if not Image.core.HAVE_XCB:
+                msg = "Pillow was built without XCB support"
+                raise OSError(msg)
+            # Set timeout for X11 screen grab
+            import threading
+            result = None
+            error = None
+            
+            def grab_thread():
+                nonlocal result, error
+                try:
+                    result = Image.core.grabscreen_x11(display_name)
+                except Exception as e:
+                    error = e
+            
+            thread = threading.Thread(target=grab_thread)
+            thread.start()
+            thread.join(timeout=5.0)  # 5s timeout
+            
+            if thread.is_alive():
+                raise TimeoutError("X11 screen grab timed out")
+            if error:
+                raise error
+            if result is None:
+                raise RuntimeError("X11 screen grab returned no result")
+            
+            size, data = result
+            im = Image.frombytes("RGB", size, data, "raw", "BGRX", size[0] * 4, 1)
             if bbox:
-                im_cropped = im.crop(bbox)
-                im.close()
-                return im_cropped
+                im = im.crop(bbox)
             return im
-        else:
-            raise
+        except (OSError, TimeoutError, RuntimeError) as e:
+            if attempt < retry_count:
+                time.sleep(retry_delay * (2 ** attempt))  # Exponential backoff
+                continue
+            else:
+                # Try fallback methods
+                if display_name is None and sys.platform not in ("darwin", "win32"):
+                    try:
+                        if shutil.which("gnome-screenshot"):
+                            args = ["gnome-screenshot", "-f"]
+                        elif shutil.which("grim"):
+                            args = ["grim"]
+                        elif shutil.which("spectacle"):
+                            args = ["spectacle", "-n", "-b", "-f", "-o"]
+                        else:
+                            raise
+                        fh, filepath = tempfile.mkstemp(".png")
+                        os.close(fh)
+                        # Set timeout for subprocess
+                        result = subprocess.run(args + [filepath], timeout=10)
+                        if result.returncode != 0:
+                            raise subprocess.CalledProcessError(result.returncode, args)
+                        im = Image.open(filepath)
+                        im.load()
+                        os.unlink(filepath)
+                        if bbox:
+                            im_cropped = im.crop(bbox)
+                            im.close()
+                            return im_cropped
+                        return im
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, IOError) as e2:
+                        robustness.track_exception("grab_timeout", environment=f"platform=linux, method=fallback, attempt={attempt}")
+                        raise
+                robustness.track_exception("grab_timeout", environment=f"platform=linux, method=xcb, attempt={attempt}")
+                raise
     else:
         im = Image.frombytes("RGB", size, data, "raw", "BGRX", size[0] * 4, 1)
         if bbox:
