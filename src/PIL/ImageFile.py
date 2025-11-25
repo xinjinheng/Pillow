@@ -36,7 +36,7 @@ import os
 import struct
 from typing import IO, Any, NamedTuple, cast
 
-from . import ExifTags, Image
+from . import ExifTags, Image, robustness
 from ._util import DeferredError, is_path
 
 TYPE_CHECKING = False
@@ -271,6 +271,7 @@ class ImageFile(Image.Image):
             self.fp.close()
         self.fp = None
 
+    @robustness.defend_null_pointer
     def load(self) -> Image.core.PixelAccess | None:
         """Load image data based on tile list"""
 
