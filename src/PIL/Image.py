@@ -52,6 +52,7 @@ from . import (
     UnidentifiedImageError,
     __version__,
     _plugins,
+    robustness,
 )
 from ._binary import i32le, o32be, o32le
 from ._deprecate import deprecate
@@ -870,6 +871,7 @@ class Image:
             msg = "cannot decode image data"
             raise ValueError(msg)
 
+    @robustness.defend_null_pointer
     def load(self) -> core.PixelAccess | None:
         """
         Allocates storage for the image and loads the pixel data.  In
@@ -3436,6 +3438,7 @@ def _decompression_bomb_check(size: tuple[int, int]) -> None:
         )
 
 
+@robustness.robust()
 def open(
     fp: StrOrBytesPath | IO[bytes],
     mode: Literal["r"] = "r",
